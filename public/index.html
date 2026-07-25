@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Web Terminal Gateway</title>
+    <link rel="stylesheet" href="vendor/xterm.css">
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <strong>Web Terminal Gateway</strong>
+        <span>在浏览器中安全接入 Linux 终端、Codex CLI 或其他 PTY 程序</span>
+      </div>
+      <div class="header-actions">
+        <button id="toolbarToggle" class="secondary toolbar-toggle" type="button" aria-controls="terminalToolbar" aria-expanded="false">工具</button>
+        <div class="status"><i id="statusDot"></i><span id="statusLabel">正在连接</span></div>
+      </div>
+    </header>
+    <main>
+      <section class="toolbar" id="terminalToolbar">
+        <label class="mode-label">模式
+          <select id="mode"><option value="codex">Codex</option><option value="shell">Linux 终端</option></select>
+        </label>
+        <label class="preset-label">常用位置
+          <select id="workspacePreset"><option>正在加载...</option></select>
+        </label>
+        <label class="path-label">起始目录
+          <input id="workspace" list="workspaceOptions" autocomplete="off" spellcheck="false" value="/">
+          <datalist id="workspaceOptions"></datalist>
+        </label>
+        <label class="session-label">会话
+          <select id="session"><option value="">无运行会话</option></select>
+        </label>
+        <button id="start">启动终端</button>
+        <button id="stop" class="secondary" disabled>关闭会话</button>
+        <button id="reconnect" class="secondary">重新连接</button>
+        <button id="takeControl" class="secondary" disabled>接管输入</button>
+        <span class="hint">刷新或断开网页不会关闭会话；只有点击关闭会话才会结束进程。</span>
+      </section>
+      <section id="terminal"></section>
+      <section class="mobile-composer" aria-label="移动端输入">
+        <textarea id="mobileInput" rows="1" enterkeyhint="send" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="使用任意输入法输入，点发送后提交到终端"></textarea>
+        <button id="mobileSend" type="button">发送</button>
+      </section>
+    </main>
+    <script src="vendor/xterm.js"></script>
+    <script src="vendor/addon-fit.js"></script>
+    <script src="app.js?v=20260617-3"></script>
+  </body>
+</html>

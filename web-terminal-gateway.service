@@ -1,0 +1,20 @@
+[Unit]
+Description=Web Terminal Gateway
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/web-terminal-gateway
+Environment=HOME=/home/ubuntu
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/web-terminal-gateway.env
+ExecStart=/usr/bin/node /opt/web-terminal-gateway/server.js
+Restart=on-failure
+RestartSec=3
+# Run this service as a dedicated, least-privileged user that can access only
+# the workspaces and terminal programs you intend to expose.
+User=ubuntu
+Group=ubuntu
+
+[Install]
+WantedBy=multi-user.target

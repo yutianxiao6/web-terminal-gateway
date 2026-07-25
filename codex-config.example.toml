@@ -1,0 +1,4 @@
+# Optional example for a dedicated Codex CLI configuration directory.
+# Adjust these values to match your security policy and Codex installation.
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
