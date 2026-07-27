@@ -24,6 +24,7 @@ function startServer(extraEnv = {}, activePort = port) {
       CODEX_BIN: process.execPath,
       CODEX_ARGS: JSON.stringify([path.join(root, "test", "fake-codex.js")]),
       MAX_SESSION_EVENT_BYTES: "1024",
+      MAX_TERMINAL_SESSIONS: "3",
       JSON_MAX_BYTES: "4096",
       ...extraEnv
     },
@@ -101,6 +102,7 @@ async function waitForSessionEvent(sessionId, cursor, predicate, label) {
       headers: { Authorization: `Bearer ${authToken}` }
     })).json();
     assert.equal(health.terminal.mode, "codex");
+    assert.equal(health.maxTerminalSessions, 3);
     assert.ok(health.terminals.some((profile) => profile.mode === "codex"));
     assert.ok(health.terminals.some((profile) => profile.mode === "shell"));
     const workspaces = await (await fetch(`${base}/api/workspaces`, {
@@ -202,6 +204,12 @@ async function waitForSessionEvent(sessionId, cursor, predicate, label) {
     const stalePoll = await request(`/api/terminal-sessions/${gapSession.id}/events?after=0`);
     assert.equal(stalePoll.resetRequired, true);
     assert.equal(stalePoll.events.length, 0);
+    const overLimit = await fetch(`${base}/api/terminal-sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ cwd: root, cols: 90, rows: 24, clientId: clientA })
+    });
+    assert.equal(overLimit.status, 429);
 
     const secondSessionStartup = await request(`/api/terminal-sessions/${secondSession.id}/events?after=0`);
     assert.ok(secondSessionStartup.events.some((event) => event.data?.includes("startup-one")));

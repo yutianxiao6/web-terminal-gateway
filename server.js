@@ -21,6 +21,7 @@ const terminalProfiles = createTerminalProfiles();
 const ignoredWorkspaceNames = new Set(["node_modules", "dist", ".git", ".astro"]);
 const maxSessionEvents = clamp(process.env.MAX_SESSION_EVENTS, 10000, 100, 100000);
 const maxSessionEventBytes = clamp(process.env.MAX_SESSION_EVENT_BYTES, 8 * 1024 * 1024, 1024, 256 * 1024 * 1024);
+const maxTerminalSessions = clamp(process.env.MAX_TERMINAL_SESSIONS, 8, 1, 256);
 const closedSessionRetentionMs = clamp(process.env.CLOSED_SESSION_RETENTION_MS, 60000, 1000, 24 * 60 * 60 * 1000);
 const pollTimeoutMs = clamp(process.env.POLL_TIMEOUT_MS, 25000, 1000, 120000);
 const inputMaxBytes = clamp(process.env.INPUT_MAX_BYTES, 65536, 1024, 1024 * 1024);
@@ -502,6 +503,7 @@ const server = http.createServer(async (request, response) => {
         ready: true,
         workspace: defaultWorkspace,
         activeTerminals: sessions.size,
+        maxTerminalSessions,
         terminal: publicTerminalProfile(defaultTerminalProfile()),
         terminals: listTerminalProfiles()
       });
@@ -515,7 +517,11 @@ const server = http.createServer(async (request, response) => {
       });
     }
     if (request.method === "POST" && url.pathname === "/api/terminal-sessions") {
-      const session = createHttpSession(await readJson(request));
+      const message = await readJson(request);
+      if (sessions.size >= maxTerminalSessions) {
+        throw httpError(429, `Active terminal limit reached (${maxTerminalSessions})`);
+      }
+      const session = createHttpSession(message);
       return json(response, 201, serializeHttpSession(session));
     }
     if (request.method === "GET" && url.pathname === "/api/terminal-sessions") {

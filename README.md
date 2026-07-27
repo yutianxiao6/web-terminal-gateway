@@ -121,6 +121,7 @@ to the service account.
 | `CODEX_HOME` | unset | Optional Codex configuration directory inherited by the Codex process. |
 | `CODEX_BIN`, `CODEX_ARGS`, `CODEX_LABEL` | profile defaults | Codex-profile overrides. |
 | `SHELL_BIN`, `SHELL_ARGS`, `SHELL_LABEL` | profile defaults | Shell-profile overrides. |
+| `MAX_TERMINAL_SESSIONS` | `8` | Maximum number of simultaneously running PTY processes. |
 | `POLL_TIMEOUT_MS` | `25000` | Long-poll timeout. |
 | `MAX_SESSION_EVENTS` | `10000` | Per-session output event retention cap. |
 | `MAX_SESSION_EVENT_BYTES` | `8388608` | Per-session retained event byte cap; lagging clients automatically restore a snapshot. |
