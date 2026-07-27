@@ -20,6 +20,7 @@ const defaultTerminalMode = (process.env.TERMINAL_MODE || "codex").toLowerCase()
 const terminalProfiles = createTerminalProfiles();
 const ignoredWorkspaceNames = new Set(["node_modules", "dist", ".git", ".astro"]);
 const maxSessionEvents = clamp(process.env.MAX_SESSION_EVENTS, 10000, 100, 100000);
+const maxSessionEventBytes = clamp(process.env.MAX_SESSION_EVENT_BYTES, 8 * 1024 * 1024, 1024, 256 * 1024 * 1024);
 const closedSessionRetentionMs = clamp(process.env.CLOSED_SESSION_RETENTION_MS, 60000, 1000, 24 * 60 * 60 * 1000);
 const pollTimeoutMs = clamp(process.env.POLL_TIMEOUT_MS, 25000, 1000, 120000);
 const inputMaxBytes = clamp(process.env.INPUT_MAX_BYTES, 65536, 1024, 1024 * 1024);
@@ -153,31 +154,46 @@ function requireClientId(value) {
 
 function readJson(request) {
   return new Promise((resolve, reject) => {
-    let content = "";
+    const chunks = [];
+    let bytes = 0;
+    let failed = false;
     request.on("data", (chunk) => {
-      content += chunk;
-      if (Buffer.byteLength(content) > jsonMaxBytes) reject(new Error("request body too large"));
+      if (failed) return;
+      bytes += chunk.length;
+      if (bytes > jsonMaxBytes) {
+        failed = true;
+        chunks.length = 0;
+        reject(httpError(413, "request body too large"));
+        return;
+      }
+      chunks.push(chunk);
     });
     request.on("end", () => {
+      if (failed) return;
       try {
+        const content = Buffer.concat(chunks, bytes).toString("utf8");
         resolve(content ? JSON.parse(content) : {});
       } catch {
-        reject(new Error("invalid JSON body"));
+        reject(httpError(400, "invalid JSON body"));
       }
     });
-    request.on("error", reject);
+    request.on("error", (error) => {
+      if (!failed) reject(error);
+    });
   });
 }
 
 async function serveFile(response, fullPath) {
   try {
     const stat = await fs.promises.stat(fullPath);
-    const cacheKey = `${fullPath}:${stat.mtimeMs}:${stat.size}`;
-    let content = staticCache.get(cacheKey);
-    if (!content) {
-      content = await fs.promises.readFile(fullPath);
-      staticCache.clear();
-      staticCache.set(cacheKey, content);
+    let cached = staticCache.get(fullPath);
+    if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+      cached = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        content: await fs.promises.readFile(fullPath)
+      };
+      staticCache.set(fullPath, cached);
     }
     const type = {
       ".css": "text/css",
@@ -189,7 +205,7 @@ async function serveFile(response, fullPath) {
       "Content-Type": `${type}; charset=utf-8`,
       "Cache-Control": type === "text/html" ? "no-store" : "public, max-age=60"
     });
-    response.end(content);
+    response.end(cached.content);
   } catch {
     json(response, 404, { error: "not found" });
   }
@@ -229,28 +245,91 @@ function spawnTerminal(message) {
   };
 }
 
-function pushHttpEvent(session, event) {
-  session.updatedAt = new Date().toISOString();
-  session.events.push({ sequence: ++session.sequence, ...event });
-  if (session.events.length > maxSessionEvents) session.events.shift();
-  for (const flush of session.waiters) flush();
+function eventSize(event) {
+  return 96 + (typeof event.data === "string" ? Buffer.byteLength(event.data) : 0);
 }
 
-function updateTerminalState(session, data) {
-  session.stateWriteQueue = session.stateWriteQueue.then(() => new Promise((resolve) => {
-    session.stateTerminal.write(data, resolve);
-  }));
+function compactHttpEvents(session) {
+  if (session.eventStartIndex < 1024 || session.eventStartIndex * 2 < session.events.length) return;
+  session.events = session.events.slice(session.eventStartIndex);
+  session.eventStartIndex = 0;
+}
+
+function notifyHttpWaiters(session) {
+  if (session.waiterNotificationScheduled) return;
+  session.waiterNotificationScheduled = true;
+  setImmediate(() => {
+    session.waiterNotificationScheduled = false;
+    for (const flush of [...session.waiters]) flush();
+  });
+}
+
+function pushHttpEvent(session, event) {
+  session.updatedAt = new Date().toISOString();
+  const storedEvent = { sequence: ++session.sequence, ...event };
+  const storedBytes = eventSize(storedEvent);
+  session.events.push(storedEvent);
+  session.eventBytes += storedBytes;
+  while (
+    session.events.length - session.eventStartIndex > maxSessionEvents ||
+    session.eventBytes > maxSessionEventBytes
+  ) {
+    const discarded = session.events[session.eventStartIndex];
+    session.eventBytes -= eventSize(discarded);
+    session.events[session.eventStartIndex++] = null;
+  }
+  compactHttpEvents(session);
+  notifyHttpWaiters(session);
+  return storedEvent.sequence;
+}
+
+function resolveTerminalStateWaiters(session) {
+  for (const waiter of [...session.stateWaiters]) {
+    if (session.stateAppliedSequence < waiter.sequence) continue;
+    session.stateWaiters.delete(waiter);
+    waiter.resolve();
+  }
+}
+
+function flushTerminalState(session) {
+  session.stateFlushScheduled = false;
+  if (session.stateWriting || !session.statePending.length) return;
+  const pending = session.statePending.splice(0);
+  const data = pending.map((entry) => entry.data).join("");
+  const sequence = pending.at(-1).sequence;
+  session.stateWriting = true;
+  session.stateTerminal.write(data, () => {
+    session.stateAppliedSequence = sequence;
+    session.stateWriting = false;
+    resolveTerminalStateWaiters(session);
+    scheduleTerminalStateFlush(session);
+  });
+}
+
+function scheduleTerminalStateFlush(session) {
+  if (session.stateWriting || session.stateFlushScheduled || !session.statePending.length) return;
+  session.stateFlushScheduled = true;
+  setImmediate(() => flushTerminalState(session));
+}
+
+function updateTerminalState(session, data, sequence) {
+  session.statePending.push({ data, sequence });
+  scheduleTerminalStateFlush(session);
+}
+
+function waitForTerminalState(session, sequence) {
+  if (session.stateAppliedSequence >= sequence) return Promise.resolve();
+  return new Promise((resolve) => {
+    session.stateWaiters.add({ sequence, resolve });
+    scheduleTerminalStateFlush(session);
+  });
 }
 
 async function snapshotTerminalState(session) {
-  let pending;
-  do {
-    pending = session.stateWriteQueue;
-    await pending;
-  } while (pending !== session.stateWriteQueue);
+  await waitForTerminalState(session, session.stateQueuedSequence);
   return {
     data: session.serializeAddon.serialize(),
-    cursor: session.sequence,
+    cursor: session.stateAppliedSequence,
     controllerId: session.controllerId
   };
 }
@@ -303,11 +382,19 @@ function createHttpSession(message) {
     mode: profile.mode,
     sequence: 0,
     events: [],
+    eventStartIndex: 0,
+    eventBytes: 0,
     waiters: new Set(),
+    waiterNotificationScheduled: false,
     controllerId: typeof message.clientId === "string" ? requireClientId(message.clientId) : null,
     stateTerminal,
     serializeAddon,
-    stateWriteQueue: Promise.resolve(),
+    statePending: [],
+    stateWriting: false,
+    stateFlushScheduled: false,
+    stateQueuedSequence: 0,
+    stateAppliedSequence: 0,
+    stateWaiters: new Set(),
     closeRequested: false,
     deleteTimer: null,
     createdAt: now,
@@ -316,8 +403,9 @@ function createHttpSession(message) {
   httpSessions.set(session.id, session);
   sessions.add(terminal);
   terminal.onData((data) => {
-    pushHttpEvent(session, { type: "output", data });
-    updateTerminalState(session, data);
+    const sequence = pushHttpEvent(session, { type: "output", data });
+    session.stateQueuedSequence = sequence;
+    updateTerminalState(session, data, sequence);
   });
   terminal.onExit(({ exitCode, signal }) => {
     sessions.delete(terminal);
@@ -334,14 +422,30 @@ function listHttpSessions() {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+function httpEventsAfter(session, after) {
+  const firstEvent = session.events[session.eventStartIndex];
+  const earliestSequence = firstEvent?.sequence || session.sequence + 1;
+  if (after > session.sequence || after < earliestSequence - 1) {
+    return { resetRequired: true, events: [], cursor: session.sequence };
+  }
+  const firstIndex = session.eventStartIndex + Math.max(0, after - earliestSequence + 1);
+  const events = session.events.slice(firstIndex);
+  return {
+    resetRequired: false,
+    events,
+    cursor: events.at(-1)?.sequence || after
+  };
+}
+
 function pollHttpSession(request, response, session, after) {
   touchHttpSession(session);
   let timer;
   const flush = () => {
-    const events = session.events.filter((event) => event.sequence > after);
-    if (!events.length && session.terminal) return;
+    if (response.writableEnded) return cleanup();
+    const result = httpEventsAfter(session, after);
+    if (!result.resetRequired && !result.events.length && session.terminal) return;
     cleanup();
-    json(response, 200, { events, cursor: events.at(-1)?.sequence || after });
+    json(response, 200, result);
   };
   const cleanup = () => {
     clearTimeout(timer);
@@ -352,7 +456,7 @@ function pollHttpSession(request, response, session, after) {
   response.on("close", cleanup);
   timer = setTimeout(() => {
     cleanup();
-    json(response, 200, { events: [], cursor: after });
+    if (!response.writableEnded) json(response, 200, { resetRequired: false, events: [], cursor: after });
   }, pollTimeoutMs);
   flush();
 }

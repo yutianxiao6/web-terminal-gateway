@@ -23,6 +23,8 @@ function startServer(extraEnv = {}, activePort = port) {
       ALLOWED_WORKSPACE_ROOT: systemRoot,
       CODEX_BIN: process.execPath,
       CODEX_ARGS: JSON.stringify([path.join(root, "test", "fake-codex.js")]),
+      MAX_SESSION_EVENT_BYTES: "1024",
+      JSON_MAX_BYTES: "4096",
       ...extraEnv
     },
     stdio: ["ignore", "pipe", "pipe"]
@@ -107,6 +109,19 @@ async function waitForSessionEvent(sessionId, cursor, predicate, label) {
     assert.ok(workspaces.workspaces.includes(root));
     assert.ok(workspaces.workspaces.includes(systemRoot));
 
+    const invalidJson = await fetch(`${base}/api/terminal-sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+      body: "{"
+    });
+    assert.equal(invalidJson.status, 400);
+    const oversizedJson = await fetch(`${base}/api/terminal-sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ padding: "x".repeat(5000) })
+    });
+    assert.equal(oversizedJson.status, 413);
+
     const session = await request("/api/terminal-sessions", {
       method: "POST",
       body: JSON.stringify({ cwd: root, cols: 90, rows: 24, clientId: clientA })
@@ -171,6 +186,22 @@ async function waitForSessionEvent(sessionId, cursor, predicate, label) {
       method: "POST",
       body: JSON.stringify({ type: "claim", clientId: clientA })
     });
+
+    const gapSession = await request("/api/terminal-sessions", {
+      method: "POST",
+      body: JSON.stringify({ cwd: root, cols: 90, rows: 24, clientId: clientA })
+    });
+    await request(`/api/terminal-sessions/${gapSession.id}/actions`, {
+      method: "POST",
+      body: JSON.stringify({ type: "input", data: "__BIG_OUTPUT__\r", clientId: clientA })
+    });
+    await waitFor(async () => {
+      const current = await request(`/api/terminal-sessions/${gapSession.id}/snapshot`);
+      return current.data.includes("BIG_OUTPUT_END");
+    }, "large-output terminal snapshot");
+    const stalePoll = await request(`/api/terminal-sessions/${gapSession.id}/events?after=0`);
+    assert.equal(stalePoll.resetRequired, true);
+    assert.equal(stalePoll.events.length, 0);
 
     const secondSessionStartup = await request(`/api/terminal-sessions/${secondSession.id}/events?after=0`);
     assert.ok(secondSessionStartup.events.some((event) => event.data?.includes("startup-one")));

@@ -21,6 +21,7 @@ const server = spawn(process.execPath, ["server.js"], {
     DEFAULT_WORKSPACE: root,
     ALLOWED_WORKSPACE_ROOT: path.parse(root).root,
     TERMINAL_MODE: "codex",
+    MAX_SESSION_EVENT_BYTES: "1024",
     CODEX_BIN: process.execPath,
     CODEX_ARGS: JSON.stringify([path.join(root, "test", "fake-codex.js")])
   },
@@ -63,23 +64,39 @@ async function stopServer() {
 }
 
 async function terminalText(page) {
-  return page.evaluate(() => document.querySelector(".xterm-rows")?.textContent || "");
+  return page.evaluate(() => {
+    const buffer = terminal.buffer.active;
+    const lines = [];
+    for (let index = 0; index < buffer.length; index++) {
+      lines.push(buffer.getLine(index)?.translateToString(true) || "");
+    }
+    return lines.join("\n");
+  });
 }
 
 async function waitForTerminalText(page, text) {
-  await page.waitForFunction((expected) => {
-    return (document.querySelector(".xterm-rows")?.textContent || "").includes(expected);
-  }, { timeout: 5000 }, text);
+  try {
+    await page.waitForFunction((expected) => {
+      const buffer = terminal.buffer.active;
+      const lines = [];
+      for (let index = 0; index < buffer.length; index++) {
+        lines.push(buffer.getLine(index)?.translateToString(true) || "");
+      }
+      return lines.join("\n").includes(expected);
+    }, { timeout: 5000, polling: 50 }, text);
+  } catch (error) {
+    error.message += `\nExpected terminal text: ${text}\nActual terminal text:\n${await terminalText(page)}`;
+    throw error;
+  }
 }
 
 async function attach(page, id) {
   await page.evaluate((target) => attachSession(target), id);
-  await page.waitForFunction((target) => sessionId === target && acceptingInput && hasControl, { timeout: 5000 }, id);
+  await page.waitForFunction((target) => sessionId === target && acceptingInput && hasControl, { timeout: 5000, polling: 50 }, id);
 }
 
 (async () => {
   let browser;
-  let secondContext;
   try {
     await waitForServer();
     browser = await puppeteer.launch({
@@ -114,13 +131,43 @@ async function attach(page, id) {
     const firstAfterSwitch = (await terminalText(page)).split("FIRST_SESSION_MARK").length - 1;
     assert.equal(firstAfterSwitch, firstBaseline, "switching sessions must not duplicate terminal output");
 
-    secondContext = await browser.createBrowserContext();
-    const secondPage = await secondContext.newPage();
+    const secondPage = await browser.newPage();
     await secondPage.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     await secondPage.goto(`${baseUrl}/?token=${authToken}`, { waitUntil: "domcontentloaded" });
-    await secondPage.waitForFunction(() => connected && Boolean(sessionId) && acceptingInput && hasControl, { timeout: 5000 });
+    await secondPage.waitForFunction(() => connected && Boolean(sessionId), { timeout: 5000 });
     assert.equal(await secondPage.evaluate(() => sessionId), firstId);
-    await page.waitForFunction(() => !hasControl && !acceptingInput, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => hasControl), true, "opening a new tab must not steal the existing tab's control");
+    assert.equal(await secondPage.evaluate(() => hasControl), false);
+
+    await attach(page, firstId);
+    await attach(secondPage, secondId);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem(activeSessionKey)), firstId);
+    assert.equal(await secondPage.evaluate(() => sessionStorage.getItem(activeSessionKey)), secondId);
+    assert.notEqual(await page.evaluate(() => clientId), await secondPage.evaluate(() => clientId));
+    await Promise.all([
+      page.evaluate(() => queueInput("FIRST_TAB_PARALLEL\r")),
+      secondPage.evaluate(() => queueInput("SECOND_TAB_PARALLEL\r"))
+    ]);
+    await Promise.all([
+      waitForTerminalText(page, 'INPUT:"FIRST_TAB_PARALLEL'),
+      waitForTerminalText(secondPage, 'INPUT:"SECOND_TAB_PARALLEL')
+    ]);
+    assert.equal(await page.evaluate(() => sessionId), firstId);
+    assert.equal(await secondPage.evaluate(() => sessionId), secondId);
+    assert.equal(await page.evaluate(() => hasControl), true);
+    assert.equal(await secondPage.evaluate(() => hasControl), true);
+
+    await Promise.all([
+      page.reload({ waitUntil: "domcontentloaded" }),
+      secondPage.reload({ waitUntil: "domcontentloaded" })
+    ]);
+    await Promise.all([
+      page.waitForFunction((target) => connected && sessionId === target && acceptingInput && hasControl, { timeout: 5000, polling: 50 }, firstId),
+      secondPage.waitForFunction((target) => connected && sessionId === target && acceptingInput && hasControl, { timeout: 5000, polling: 50 }, secondId)
+    ]);
+
+    await attach(secondPage, firstId);
+    await page.waitForFunction(() => !hasControl && !acceptingInput, { timeout: 5000, polling: 50 });
 
     await secondPage.evaluate(() => queueInput("SECOND_BROWSER_MARK\r"));
     await waitForTerminalText(secondPage, "SECOND_BROWSER_MARK");
@@ -136,9 +183,11 @@ async function attach(page, id) {
     await secondPage.click("#mobileSend");
     await waitForTerminalText(secondPage, "第三方输入法");
 
+    await secondPage.evaluate(() => queueInput("__BIG_OUTPUT__\r"));
+    await waitForTerminalText(secondPage, "BIG_OUTPUT_END");
+
     console.log("browser test passed");
   } finally {
-    if (secondContext) await secondContext.close().catch(() => {});
     if (browser) await browser.close().catch(() => {});
     await stopServer();
     clearInterval(keepAlive);

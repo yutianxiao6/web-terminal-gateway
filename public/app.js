@@ -43,6 +43,7 @@ let sessions = [];
 let hasControl = false;
 let acceptingInput = false;
 let pollGeneration = 0;
+let activePollController = null;
 let inputBuffer = "";
 let inputTimer;
 let inputSendQueue = Promise.resolve();
@@ -194,8 +195,10 @@ async function loadSessions() {
   }
   sessions = (result.sessions || []).map(normalizeSession);
   if (sessionId && !sessions.some((session) => session.id === sessionId)) {
+    stopPolling();
+    pollGeneration++;
     sessionId = null;
-    localStorage.removeItem(activeSessionKey);
+    sessionStorage.removeItem(activeSessionKey);
   }
   renderSessions();
   return sessions;
@@ -227,8 +230,18 @@ function enqueueInput(data) {
 }
 
 function handleEvents(id, events) {
+  let output = "";
+  const flushOutput = () => {
+    if (!output) return;
+    if (sessionId === id) terminal.write(output);
+    output = "";
+  };
   for (const event of events) {
-    if (event.type === "output" && sessionId === id) terminal.write(event.data);
+    if (event.type === "output") {
+      output += event.data;
+      continue;
+    }
+    flushOutput();
     if (event.type === "control" && sessionId === id) {
       hasControl = event.controllerId === clientId;
       acceptingInput = hasControl;
@@ -242,7 +255,7 @@ function handleEvents(id, events) {
         sessionId = null;
         hasControl = false;
         acceptingInput = false;
-        localStorage.removeItem(activeSessionKey);
+        sessionStorage.removeItem(activeSessionKey);
       }
       pollGeneration++;
       updateButtons();
@@ -251,14 +264,42 @@ function handleEvents(id, events) {
       loadSessions().catch(() => {});
     }
   }
+  flushOutput();
+}
+
+function stopPolling() {
+  activePollController?.abort();
+  activePollController = null;
+}
+
+async function restoreSnapshot(id, generation) {
+  const snapshot = await api(`/api/terminal-sessions/${encodeURIComponent(id)}/snapshot`);
+  if (sessionId !== id || pollGeneration !== generation) return null;
+  terminal.reset();
+  await writeTerminal(snapshot.data);
+  if (sessionId !== id || pollGeneration !== generation) return null;
+  hasControl = snapshot.controllerId === clientId;
+  acceptingInput = hasControl;
+  updateButtons();
+  return snapshot;
 }
 
 async function pollEvents(id, generation, startCursor = 0) {
   let cursor = startCursor;
   while (sessionId === id && pollGeneration === generation) {
+    const controller = new AbortController();
+    activePollController = controller;
     try {
-      const result = await api(`/api/terminal-sessions/${encodeURIComponent(id)}/events?after=${cursor}`);
+      const result = await api(`/api/terminal-sessions/${encodeURIComponent(id)}/events?after=${cursor}`, {
+        signal: controller.signal
+      });
       if (sessionId !== id || pollGeneration !== generation) return;
+      if (result.resetRequired) {
+        const snapshot = await restoreSnapshot(id, generation);
+        if (!snapshot) return;
+        cursor = snapshot.cursor;
+        continue;
+      }
       cursor = result.cursor;
       handleEvents(id, result.events);
       if (sessionId === id) {
@@ -266,8 +307,11 @@ async function pollEvents(id, generation, startCursor = 0) {
       }
     } catch (error) {
       if (sessionId !== id || pollGeneration !== generation) return;
+      if (error.name === "AbortError") return;
       setStatus("error", "网络中断，正在通过 HTTP 重连");
       await wait(1200);
+    } finally {
+      if (activePollController === controller) activePollController = null;
     }
   }
 }
@@ -292,13 +336,14 @@ async function claimControl(id = sessionId, enableInput = true) {
   return hasControl;
 }
 
-async function attachSession(id) {
+async function attachSession(id, takeControl = true) {
   const session = sessions.find((candidate) => candidate.id === id);
   if (!session) {
+    stopPolling();
     sessionId = null;
     hasControl = false;
     acceptingInput = false;
-    localStorage.removeItem(activeSessionKey);
+    sessionStorage.removeItem(activeSessionKey);
     pollGeneration++;
     renderSessions();
     setStatus("idle", "未选择会话");
@@ -308,7 +353,7 @@ async function attachSession(id) {
   acceptingInput = false;
   hasControl = false;
   sessionId = id;
-  localStorage.setItem(activeSessionKey, id);
+  sessionStorage.setItem(activeSessionKey, id);
   $("#session").value = id;
   terminalLabel = session.command || terminalLabels.get(session.mode) || terminalLabel;
   if ([...$("#mode").options].some((option) => option.value === session.mode)) {
@@ -316,19 +361,16 @@ async function attachSession(id) {
   }
   $("#workspace").value = session.cwd;
   if ([...$("#workspacePreset").options].some((option) => option.value === session.cwd)) $("#workspacePreset").value = session.cwd;
+  stopPolling();
   const generation = ++pollGeneration;
   terminal.reset();
   updateButtons();
   setStatus("ready", `正在恢复 ${terminalLabel} 会话`);
   setControlsExpanded(false);
   try {
-    await claimControl(id, false);
-    const snapshot = await api(`/api/terminal-sessions/${encodeURIComponent(id)}/snapshot`);
-    if (sessionId !== id || pollGeneration !== generation) return;
-    terminal.reset();
-    await writeTerminal(snapshot.data);
-    if (sessionId !== id || pollGeneration !== generation) return;
-    acceptingInput = hasControl;
+    if (takeControl) await claimControl(id, false);
+    const snapshot = await restoreSnapshot(id, generation);
+    if (!snapshot) return;
     terminal.focus();
     if (hasControl) {
       const { cols, rows } = dimensions();
@@ -438,12 +480,12 @@ async function reconnect() {
   try {
     await loadWorkspaces();
     await loadSessions();
-    const saved = localStorage.getItem(activeSessionKey);
+    const saved = sessionStorage.getItem(activeSessionKey);
     const preferred = [sessionId, saved].find((id) => id && sessions.some((session) => session.id === id && session.running));
     const fallback = sessions.find((session) => session.running)?.id;
     const target = preferred || fallback;
     if (target) {
-      attachSession(target);
+      attachSession(target, false);
     } else {
       setStatus("idle", `没有可恢复的 ${terminalLabel} 会话`);
       updateButtons();

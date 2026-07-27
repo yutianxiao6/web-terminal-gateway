@@ -123,6 +123,7 @@ to the service account.
 | `SHELL_BIN`, `SHELL_ARGS`, `SHELL_LABEL` | profile defaults | Shell-profile overrides. |
 | `POLL_TIMEOUT_MS` | `25000` | Long-poll timeout. |
 | `MAX_SESSION_EVENTS` | `10000` | Per-session output event retention cap. |
+| `MAX_SESSION_EVENT_BYTES` | `8388608` | Per-session retained event byte cap; lagging clients automatically restore a snapshot. |
 | `CLOSED_SESSION_RETENTION_MS` | `60000` | Closed-session replay retention. |
 | `TERMINAL_SCROLLBACK` | `5000` | Lines retained in each server-side terminal snapshot. |
 | `INPUT_MAX_BYTES` | `65536` | Maximum bytes in one input action. |
@@ -131,10 +132,12 @@ to the service account.
 Refreshing or closing the page does not terminate a PTY process. Use **Close
 session** in the UI to end it.
 
-When multiple browsers open the same session, the most recently attached
-browser becomes the input controller. Other browsers continue receiving output
-in read-only mode and can explicitly take control from the toolbar or by
-clicking the terminal.
+When multiple browsers open the same session, the most recently selected or
+explicitly claimed browser becomes the input controller. Merely opening a new
+tab does not steal control. Other browsers continue receiving output in
+read-only mode and can take control from the toolbar or by clicking the
+terminal. Each tab remembers its own selected session, so separate tabs can
+control separate sessions concurrently.
 
 ## systemd
 
@@ -153,8 +156,9 @@ The smoke test starts the backend with a fake CLI and verifies PTY startup,
 incremental output, input, resize handling, process exit, and shell command
 execution over HTTP polling.
 
-An optional browser-level regression test covers session switching,
-multi-browser input control, and the mobile IME composer:
+An optional browser-level regression test covers session switching, concurrent
+tabs on separate sessions, multi-browser input control, event-cache snapshot
+recovery, and the mobile IME composer:
 
 ```bash
 CHROME_BIN=/usr/bin/google-chrome npm run test:browser
