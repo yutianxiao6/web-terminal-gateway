@@ -105,6 +105,34 @@ async function attach(page, id) {
       args: ["--no-sandbox", "--disable-dev-shm-usage"]
     });
 
+    const proxyAuthPage = await browser.newPage();
+    let rejectedStaleToken = 0;
+    let retriedWithProxyAuth = 0;
+    await proxyAuthPage.evaluateOnNewDocument(() => {
+      localStorage.setItem("terminalGatewayToken", "stale-proxy-token");
+    });
+    await proxyAuthPage.setRequestInterception(true);
+    proxyAuthPage.on("request", (request) => {
+      if (!request.url().startsWith(`${baseUrl}/api/`)) return request.continue();
+      const headers = request.headers();
+      if (headers.authorization === "Bearer stale-proxy-token") {
+        rejectedStaleToken += 1;
+        return request.respond({
+          status: 401,
+          headers: { "Content-Type": "application/json", "WWW-Authenticate": 'Basic realm="test"' },
+          body: JSON.stringify({ error: "basic authentication required" })
+        });
+      }
+      if (!headers.authorization) retriedWithProxyAuth += 1;
+      return request.continue({ headers: { ...headers, Authorization: `Bearer ${authToken}` } });
+    });
+    await proxyAuthPage.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+    await proxyAuthPage.waitForFunction(() => connected, { timeout: 5000 });
+    assert.equal(rejectedStaleToken, 1, "a stale bearer token should be attempted once");
+    assert.ok(retriedWithProxyAuth >= 1, "a Basic-auth proxy challenge should retry without the stale bearer token");
+    assert.equal(await proxyAuthPage.evaluate(() => localStorage.getItem("terminalGatewayToken")), null);
+    await proxyAuthPage.close();
+
     const page = await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(`${baseUrl}/?token=${authToken}`, { waitUntil: "domcontentloaded" });

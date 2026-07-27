@@ -7,7 +7,7 @@ if (suppliedToken) {
   query.delete("token");
   history.replaceState(null, "", `${location.pathname}${query.size ? `?${query}` : ""}${location.hash}`);
 }
-const token = suppliedToken || localStorage.getItem("terminalGatewayToken") || "";
+let token = suppliedToken || localStorage.getItem("terminalGatewayToken") || "";
 const basePath = location.pathname.replace(/\/[^/]*$/, "");
 const $ = (selector) => document.querySelector(selector);
 const activeSessionKey = "terminalGatewayActiveSessionId";
@@ -103,14 +103,23 @@ function dimensions() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(`${basePath}${path}`, {
+  const request = (includeToken) => fetch(`${basePath}${path}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(includeToken && token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {})
     }
   });
+  let response = await request(true);
+  const authenticationChallenge = response.headers.get("WWW-Authenticate") || "";
+  if (token && response.status === 401 && /(^|\s|,)Basic\b/i.test(authenticationChallenge)) {
+    response = await request(false);
+    if (response.ok) {
+      token = "";
+      localStorage.removeItem("terminalGatewayToken");
+    }
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.error || `请求失败 (${response.status})`);
   return body;
